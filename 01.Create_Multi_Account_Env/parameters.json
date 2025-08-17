@@ -1,0 +1,10 @@
+[
+    {
+        "ParameterKey": "DevAccountEmail",
+        "ParameterValue": "ngosylong0+SOA-Dev-1@gmail.com"
+    },
+    {
+        "ParameterKey": "ProdAccountEmail", 
+        "ParameterValue": "ngosylong0+SOA-Prod-1@gmail.com"
+    }
+]

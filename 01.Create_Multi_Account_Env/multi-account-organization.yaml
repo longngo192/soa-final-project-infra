@@ -1,0 +1,570 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: |
+  Template tạo AWS Organizations với 2 member accounts (Development và Production)
+  và thiết lập cross-account IAM roles với Custom Resource để đảm bảo accounts sẵn sàng.
+
+  Account hiện tại sẽ trở thành Management Account.
+
+  Yêu cầu:
+  - Chạy từ account sẽ làm Management Account
+  - Có quyền organizations:CreateAccount
+  - Email addresses phải unique và chưa được sử dụng
+
+# ========================================================================================
+# PARAMETERS - Các tham số đầu vào
+# ========================================================================================
+Parameters:
+  DevAccountEmail:
+    Type: String
+    Description: Email address cho Development Account (phải unique)
+    Default: soa-dev-account@yourcompany.com
+    AllowedPattern: ^[^\s@]+@[^\s@]+\.[^\s@]+$
+    ConstraintDescription: Phải là email hợp lệ
+
+  ProdAccountEmail:
+    Type: String
+    Description: Email address cho Production Account (phải unique)
+    Default: soa-prod-account@yourcompany.com
+    AllowedPattern: ^[^\s@]+@[^\s@]+\.[^\s@]+$
+    ConstraintDescription: Phải là email hợp lệ
+
+  OrganizationRoleName:
+    Type: String
+    Description: Tên role sẽ được tạo trong member accounts
+    Default: OrganizationAccountAccessRole
+
+  CrossAccountRoleName:
+    Type: String
+    Description: Tên role cho cross-account access
+    Default: SOAPlatformCrossAccountRole
+
+# ========================================================================================
+# RESOURCES - Các tài nguyên AWS sẽ được tạo
+# ========================================================================================
+Resources:
+
+  # ----------------------------------------------------------------------------------------
+  # 1. LAMBDA EXECUTION ROLE CHO CUSTOM RESOURCE
+  # ----------------------------------------------------------------------------------------
+  CustomResourceExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AWS::StackName}-CustomResourceRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: AccountValidationPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sts:AssumeRole
+                  - organizations:DescribeOrganization
+                  - organizations:CreateOrganization
+                  - organizations:DescribeAccount
+                  - organizations:ListAccounts
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:GetRole
+                  - iam:TagRole
+                  - iam:UpdateAssumeRolePolicy
+                Resource: '*'
+      Path: /soa-platform/
+
+  # ----------------------------------------------------------------------------------------
+  # 2. ORGANIZATION CHECKER - KIỂM TRA VÀ TẠO ORGANIZATION NẾU CẦN
+  # ----------------------------------------------------------------------------------------
+  OrganizationCheckerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-OrganizationChecker
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt CustomResourceExecutionRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import cfnresponse
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def lambda_handler(event, context):
+              try:
+                  logger.info(f"Event: {json.dumps(event)}")
+
+                  request_type = event['RequestType']
+
+                  if request_type == 'Delete':
+                      # Không xóa organization khi delete stack
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+
+                  # Check và tạo organization nếu cần
+                  result = check_or_create_organization()
+
+                  if result['success']:
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, result['data'])
+                  else:
+                      cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=result['error'])
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+          def check_or_create_organization():
+              organizations = boto3.client('organizations')
+
+              try:
+                  # Kiểm tra xem organization đã tồn tại chưa
+                  response = organizations.describe_organization()
+                  org_id = response['Organization']['Id']
+                  org_arn = response['Organization']['Arn']
+
+                  logger.info(f"Organization already exists: {org_id}")
+
+                  return {
+                      'success': True,
+                      'data': {
+                          'OrganizationId': org_id,
+                          'OrganizationArn': org_arn,
+                          'Action': 'EXISTING'
+                      }
+                  }
+
+              except organizations.exceptions.AWSOrganizationsNotInUseException:
+                  # Organization chưa tồn tại, tạo mới
+                  logger.info("No organization found, creating new one...")
+
+                  try:
+                      response = organizations.create_organization(
+                          FeatureSet='ALL'
+                      )
+
+                      org_id = response['Organization']['Id']
+                      org_arn = response['Organization']['Arn']
+
+                      logger.info(f"Created new organization: {org_id}")
+
+                      return {
+                          'success': True,
+                          'data': {
+                              'OrganizationId': org_id,
+                              'OrganizationArn': org_arn,
+                              'Action': 'CREATED'
+                          }
+                      }
+
+                  except Exception as e:
+                      return {
+                          'success': False,
+                          'error': f"Failed to create organization: {str(e)}"
+                      }
+
+              except Exception as e:
+                  return {
+                      'success': False,
+                      'error': f"Failed to check organization: {str(e)}"
+                  }
+
+  # ----------------------------------------------------------------------------------------
+  # 3. CUSTOM RESOURCE ĐỂ CHECK/CREATE ORGANIZATION
+  # ----------------------------------------------------------------------------------------
+  OrganizationHandler:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt OrganizationCheckerFunction.Arn
+    Metadata:
+      Description: |
+        Custom Resource để kiểm tra organization hiện có hoặc tạo mới nếu cần.
+        Không xóa organization khi delete stack để bảo vệ dữ liệu.
+  # ----------------------------------------------------------------------------------------
+  # 4. LAMBDA FUNCTION CHO ACCOUNT VALIDATION VÀ ROLE CREATION
+  # ----------------------------------------------------------------------------------------
+  AccountValidationFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-AccountValidator
+      Runtime: python3.9
+      Handler: index.lambda_handler
+      Role: !GetAtt CustomResourceExecutionRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import cfnresponse
+          import time
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def lambda_handler(event, context):
+              try:
+                  logger.info(f"Event: {json.dumps(event)}")
+
+                  request_type = event['RequestType']
+                  properties = event['ResourceProperties']
+
+                  if request_type == 'Delete':
+                      # Cleanup cross-account roles khi xóa stack
+                      cleanup_roles(properties)
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
+                      return
+
+                  # Validate accounts và tạo cross-account roles
+                  result = validate_and_create_roles(properties)
+
+                  if result['success']:
+                      cfnresponse.send(event, context, cfnresponse.SUCCESS, result['data'])
+                  else:
+                      cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=result['error'])
+
+              except Exception as e:
+                  logger.error(f"Error: {str(e)}")
+                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, reason=str(e))
+
+          def validate_and_create_roles(properties):
+              sts = boto3.client('sts')
+              iam = boto3.client('iam')
+
+              dev_account_id = properties['DevAccountId']
+              prod_account_id = properties['ProdAccountId']
+              mgmt_account_id = properties['MgmtAccountId']
+              cross_account_role_name = properties['CrossAccountRoleName']
+              org_role_name = properties['OrganizationRoleName']
+
+              logger.info(f"Validating accounts: Dev={dev_account_id}, Prod={prod_account_id}")
+
+              # Đợi và validate accounts
+              max_attempts = 20
+              for attempt in range(max_attempts):
+                  try:
+                      # Test assume role vào dev account
+                      dev_ready = test_assume_role(sts, dev_account_id, org_role_name)
+                      prod_ready = test_assume_role(sts, prod_account_id, org_role_name)
+
+                      if dev_ready and prod_ready:
+                          logger.info("Both accounts are ready!")
+                          break
+
+                      if attempt < max_attempts - 1:
+                          logger.info(f"Accounts not ready yet, waiting... (attempt {attempt + 1}/{max_attempts})")
+                          time.sleep(15)
+                      else:
+                          return {
+                              'success': False,
+                              'error': f"Accounts not ready after {max_attempts} attempts"
+                          }
+
+                  except Exception as e:
+                      if attempt < max_attempts - 1:
+                          logger.info(f"Validation attempt {attempt + 1} failed: {str(e)}, retrying...")
+                          time.sleep(15)
+                      else:
+                          return {
+                              'success': False,
+                              'error': f"Account validation failed: {str(e)}"
+                          }
+
+              # Tạo cross-account roles
+              try:
+                  dev_role_arn = create_cross_account_role(
+                      iam, f"{cross_account_role_name}-Dev",
+                      mgmt_account_id, dev_account_id, "Development"
+                  )
+
+                  prod_role_arn = create_cross_account_role(
+                      iam, f"{cross_account_role_name}-Prod",
+                      mgmt_account_id, prod_account_id, "Production"
+                  )
+
+                  return {
+                      'success': True,
+                      'data': {
+                          'DevRoleArn': dev_role_arn,
+                          'ProdRoleArn': prod_role_arn
+                      }
+                  }
+
+              except Exception as e:
+                  return {
+                      'success': False,
+                      'error': f"Failed to create cross-account roles: {str(e)}"
+                  }
+
+          def test_assume_role(sts, account_id, role_name):
+              try:
+                  response = sts.assume_role(
+                      RoleArn=f"arn:aws:iam::{account_id}:role/{role_name}",
+                      RoleSessionName="ValidationTest"
+                  )
+                  return True
+              except Exception as e:
+                  logger.info(f"Account {account_id} not ready: {str(e)}")
+                  return False
+
+          def create_cross_account_role(iam, role_name, mgmt_account_id, target_account_id, environment):
+              trust_policy = {
+                  "Version": "2012-10-17",
+                  "Statement": [
+                      {
+                          "Effect": "Allow",
+                          "Principal": {
+                              "AWS": f"arn:aws:iam::{mgmt_account_id}:root"
+                          },
+                          "Action": "sts:AssumeRole",
+                          "Condition": {
+                              "Bool": {
+                                  "aws:MultiFactorAuthPresent": "true"
+                              }
+                          }
+                      },
+                      {
+                          "Effect": "Allow",
+                          "Principal": {
+                              "AWS": f"arn:aws:iam::{target_account_id}:root"
+                          },
+                          "Action": "sts:AssumeRole"
+                      }
+                  ]
+              }
+
+              try:
+                  # Tạo role
+                  response = iam.create_role(
+                      RoleName=role_name,
+                      AssumeRolePolicyDocument=json.dumps(trust_policy),
+                      Path="/soa-platform/",
+                      Description=f"Cross-account role for {environment} environment",
+                      Tags=[
+                          {'Key': 'Purpose', 'Value': 'CrossAccountAccess'},
+                          {'Key': 'TargetAccount', 'Value': environment},
+                          {'Key': 'ManagedBy', 'Value': 'CloudFormation'}
+                      ]
+                  )
+
+                  # Attach AdministratorAccess policy
+                  iam.attach_role_policy(
+                      RoleName=role_name,
+                      PolicyArn="arn:aws:iam::aws:policy/AdministratorAccess"
+                  )
+
+                  return response['Role']['Arn']
+
+              except iam.exceptions.EntityAlreadyExistsException:
+                  # Role đã tồn tại, update trust policy
+                  iam.update_assume_role_policy(
+                      RoleName=role_name,
+                      PolicyDocument=json.dumps(trust_policy)
+                  )
+
+                  role = iam.get_role(RoleName=role_name)
+                  return role['Role']['Arn']
+
+          def cleanup_roles(properties):
+              iam = boto3.client('iam')
+              cross_account_role_name = properties['CrossAccountRoleName']
+
+              for env in ['Dev', 'Prod']:
+                  role_name = f"{cross_account_role_name}-{env}"
+                  try:
+                      # Detach policies
+                      iam.detach_role_policy(
+                          RoleName=role_name,
+                          PolicyArn="arn:aws:iam::aws:policy/AdministratorAccess"
+                      )
+
+                      # Delete role
+                      iam.delete_role(RoleName=role_name)
+                      logger.info(f"Deleted role: {role_name}")
+
+                  except Exception as e:
+                      logger.info(f"Role {role_name} cleanup: {str(e)}")
+
+  # ----------------------------------------------------------------------------------------
+  # 5. TẠO DEVELOPMENT ACCOUNT
+  # ----------------------------------------------------------------------------------------
+  SOADevelopmentAccount:
+    Type: AWS::Organizations::Account
+    Properties:
+      AccountName: soa-platform-dev
+      Email: !Ref DevAccountEmail
+      RoleName: !Ref OrganizationRoleName
+      Tags:
+        - Key: Environment
+          Value: Development
+        - Key: Platform
+          Value: SOA
+        - Key: ManagedBy
+          Value: CloudFormation
+    DependsOn: OrganizationHandler
+    DeletionPolicy: Retain
+    Metadata:
+      Description: |
+        Tạo Development Account cho SOA Platform.
+        Account này sẽ có role OrganizationAccountAccessRole
+        mà Management Account có thể assume.
+
+  # ----------------------------------------------------------------------------------------
+  # 6. TẠO PRODUCTION ACCOUNT  
+  # ----------------------------------------------------------------------------------------
+  SOAProductionAccount:
+    Type: AWS::Organizations::Account
+    Properties:
+      AccountName: soa-platform-prod
+      Email: !Ref ProdAccountEmail
+      RoleName: !Ref OrganizationRoleName
+      Tags:
+        - Key: Environment
+          Value: Production
+        - Key: Platform
+          Value: SOA
+        - Key: ManagedBy
+          Value: CloudFormation
+    DependsOn: SOADevelopmentAccount
+    DeletionPolicy: Retain
+    Metadata:
+      Description: |
+        Tạo Production Account cho SOA Platform.
+        Phải tạo sau Dev Account do giới hạn của Organizations.
+
+  # ----------------------------------------------------------------------------------------
+  # 7. CUSTOM RESOURCE ĐỂ VALIDATE ACCOUNTS VÀ TẠO CROSS-ACCOUNT ROLES
+  # ----------------------------------------------------------------------------------------
+  AccountValidationAndRoleCreation:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt AccountValidationFunction.Arn
+      DevAccountId: !Ref SOADevelopmentAccount
+      ProdAccountId: !Ref SOAProductionAccount
+      MgmtAccountId: !Ref AWS::AccountId
+      CrossAccountRoleName: !Ref CrossAccountRoleName
+      OrganizationRoleName: !Ref OrganizationRoleName
+      # Trigger update khi accounts thay đổi
+      Timestamp: !Sub ${SOADevelopmentAccount}-${SOAProductionAccount}
+    DependsOn:
+      - SOADevelopmentAccount
+      - SOAProductionAccount
+    Metadata:
+      Description: |
+        Custom Resource để validate rằng accounts đã sẵn sàng
+        và tạo cross-account IAM roles an toàn.
+
+# ========================================================================================
+# OUTPUTS - Các giá trị đầu ra hữu ích
+# ========================================================================================
+Outputs:
+
+  # Organization Information
+  OrganizationId:
+    Description: ID của AWS Organization (existing hoặc mới tạo)
+    Value: !GetAtt OrganizationHandler.OrganizationId
+    Export:
+      Name: !Sub ${AWS::StackName}-OrganizationId
+
+  OrganizationArn:
+    Description: ARN của AWS Organization
+    Value: !GetAtt OrganizationHandler.OrganizationArn
+    Export:
+      Name: !Sub ${AWS::StackName}-OrganizationArn
+
+  OrganizationAction:
+    Description: Action taken for organization (CREATED hoặc EXISTING)
+    Value: !GetAtt OrganizationHandler.Action
+
+  ManagementAccountId:
+    Description: Account ID của Management Account (account hiện tại)
+    Value: !Ref AWS::AccountId
+    Export:
+      Name: !Sub ${AWS::StackName}-ManagementAccountId
+
+  # Development Account Information
+  DevelopmentAccountId:
+    Description: Account ID của Development Account
+    Value: !Ref SOADevelopmentAccount
+    Export:
+      Name: !Sub ${AWS::StackName}-DevelopmentAccountId
+
+  DevelopmentAccountEmail:
+    Description: Email của Development Account
+    Value: !Ref DevAccountEmail
+    Export:
+      Name: !Sub ${AWS::StackName}-DevelopmentAccountEmail
+
+  # Production Account Information  
+  ProductionAccountId:
+    Description: Account ID của Production Account
+    Value: !Ref SOAProductionAccount
+    Export:
+      Name: !Sub ${AWS::StackName}-ProductionAccountId
+
+  ProductionAccountEmail:
+    Description: Email của Production Account
+    Value: !Ref ProdAccountEmail
+    Export:
+      Name: !Sub ${AWS::StackName}-ProductionAccountEmail
+
+  # Cross-Account Role Information (từ Custom Resource)
+  CrossAccountRoleDevArn:
+    Description: ARN của Cross-Account Role cho Development
+    Value: !GetAtt AccountValidationAndRoleCreation.DevRoleArn
+    Export:
+      Name: !Sub ${AWS::StackName}-CrossAccountRoleDevArn
+
+  CrossAccountRoleProdArn:
+    Description: ARN của Cross-Account Role cho Production
+    Value: !GetAtt AccountValidationAndRoleCreation.ProdRoleArn
+    Export:
+      Name: !Sub ${AWS::StackName}-CrossAccountRoleProdArn
+
+  # Lambda Function Information
+  ValidationFunctionArn:
+    Description: ARN của Lambda function dùng để validate accounts
+    Value: !GetAtt AccountValidationFunction.Arn
+
+  # Useful Commands
+  AssumeRoleCommandDev:
+    Description: AWS CLI command để assume role vào Development Account
+    Value: !Sub |
+      aws sts assume-role \
+        --role-arn "arn:aws:iam::${SOADevelopmentAccount}:role/${OrganizationRoleName}" \
+        --role-session-name "DevAccountSession"
+
+  AssumeRoleCommandProd:
+    Description: AWS CLI command để assume role vào Production Account
+    Value: !Sub |
+      aws sts assume-role \
+        --role-arn "arn:aws:iam::${SOAProductionAccount}:role/${OrganizationRoleName}" \
+        --role-session-name "ProdAccountSession"
+
+  # Cross-Account CLI Commands
+  AssumeRoleCommandDevCrossAccount:
+    Description: AWS CLI command để assume cross-account role cho Development
+    Value: !Sub |
+      aws sts assume-role \
+        --role-arn "${AccountValidationAndRoleCreation.DevRoleArn}" \
+        --role-session-name "DevCrossAccountSession"
+
+  AssumeRoleCommandProdCrossAccount:
+    Description: AWS CLI command để assume cross-account role cho Production
+    Value: !Sub |
+      aws sts assume-role \
+        --role-arn "${AccountValidationAndRoleCreation.ProdRoleArn}" \
+        --role-session-name "ProdCrossAccountSession"
